@@ -60,13 +60,18 @@ def pilot_has_it(state):
 MAV_STATE_CRITICAL = 5   # ArduCopter vehicle_system_status: có failsafe đang bật (RC, pin, GCS, EKF, terrain, ADS-B, DR)
 
 
-def takeover_text(state):
+def takeover_text(state, dropped=False):
     """Câu báo khi node buông vì không còn GUIDED: FC failsafe hay phi công. Sim 21/11/2026: mất RC -> FC 'Radio
     Failsafe' -> LAND/RTL mà node báo 'PHI CÔNG CAN THIỆP'. system_status đi CÙNG heartbeat với mode nên không lệch.
     ponytail: phi công gạt mode lúc failsafe còn bật (vd pin đã failsafe) cũng ra 'FC FAILSAFE'; fence không đặt cờ
-    này (FC thật tắt fence) - cần phân biệt thì đọc thêm /mavros/statustext/recv."""
-    who = 'FC FAILSAFE' if state.system_status == MAV_STATE_CRITICAL else 'PHI CÔNG CAN THIỆP'
-    return f'{who} ({state.mode}): dừng'
+    này (FC thật tắt fence) - cần phân biệt thì đọc thêm /mavros/statustext/recv.
+    dropped: đã thả xong, bị giành lái lúc VỀ. Bay thật 03/12/2026: pin failsafe RTL 7 s sau khi thả, node im lặng,
+    tablet chỉ còn câu bridge 'kết thúc (mã 1)' như task hỏng. 'PHI CÔNG' ngắn để vừa TEXT_MAX; mode dài thì bỏ ': dừng'."""
+    fs = state.system_status == MAV_STATE_CRITICAL
+    if not dropped:
+        return f'{"FC FAILSAFE" if fs else "PHI CÔNG CAN THIỆP"} ({state.mode}): dừng'
+    text = f'ĐÃ THẢ — {"FC FAILSAFE" if fs else "PHI CÔNG"} ({state.mode}): dừng'
+    return text if len(('FIRE: ' + text).encode()) <= TEXT_MAX else text[:-len(': dừng')]
 
 
 def fc_block(connected, armed, prearm_ok, has_pos):
@@ -341,8 +346,12 @@ class FireMission(GuidedNode):
         search_alt (GUIDED - cùng đường, cùng độ cao lúc đi), LAND tại đó. Thay RTL: RTL leo lên RTL_ALT (sim 15 m)
         rồi hạ chậm - đo sim 16/11 mất ~50 s của chu trình 78 s. Cơ cấu thả đóng `close_after` s sau lúc nhả,
         TRONG LÚC bay (bản cũ đứng chờ 2 s). Không có chỗ ARM (giao điểm lúc đang bay) / bay về quá hạn: RTL.
-        True = đã hạ cánh, disarm."""
+        True = đã hạ cánh, disarm. Bị giành lái: báo 'ĐÃ THẢ — ...: dừng' rồi buông."""
         pending = [True]
+
+        def pilot():
+            self.notify(takeover_text(self.state, dropped=True), StatusText.WARNING)
+            return False
 
         def close():   # gọi trong vòng bay (stop=): đóng cơ cấu đúng một lần, không dừng bay
             if pending[0] and time.time() - t_rel >= close_after:
@@ -353,7 +362,7 @@ class FireMission(GuidedNode):
 
         p = self.pose.pose.position
         if self.fly_to(p.x, p.y, self.search_alt, tol=0.5, timeout=30.0 + self.search_alt, stop=close) == 'pilot':
-            return False
+            return pilot()
         if self.home is None:
             res = 'none'
         else:
@@ -364,7 +373,7 @@ class FireMission(GuidedNode):
         if pending[0]:   # về tới nơi trước close_after (chỗ ARM ngay dưới đám cháy): chờ nốt rồi đóng
             self.wait_until(lambda: close() or not pending[0], close_after + 1.0)
         if res == 'pilot':
-            return False
+            return pilot()
         if res != 'ok':
             self.notify('Không về được chỗ ARM: RTL' if self.home else 'Quay về (RTL)', StatusText.WARNING)
             self.climb_rtl()
@@ -569,7 +578,9 @@ class FireMission(GuidedNode):
         self.set_zoom(1.0)
         landed = self.go_home(t_rel)
         log.info('ha canh xong, da disarm' if landed else 'chua ha canh / phi cong lai')
-        return landed
+        # Đã thả = xong việc (mã 0): về / hạ cánh bị ngắt thì go_home đã tự báo lý do. Trả `landed` như cũ thì bridge
+        # đẩy 'kết thúc (mã 1)' lên tablet ngay sau một lần thả thành công (bay thật 03/12/2026).
+        return True
 
 
 def main():
@@ -603,6 +614,13 @@ def _selfcheck():
     # ai đổi mode: FC failsafe (MAV_STATE_CRITICAL) hay phi công (ACTIVE 4)
     assert takeover_text(S(mode='RTL', system_status=5)) == 'FC FAILSAFE (RTL): dừng'
     assert takeover_text(S(mode='LOITER', system_status=4)) == 'PHI CÔNG CAN THIỆP (LOITER): dừng'
+    # đã thả rồi mới bị giành lái (bay thật 03/12/2026: pin failsafe RTL lúc về)
+    assert takeover_text(S(mode='RTL', system_status=5), dropped=True) == 'ĐÃ THẢ — FC FAILSAFE (RTL): dừng'
+    assert takeover_text(S(mode='POSHOLD', system_status=4), dropped=True) == 'ĐÃ THẢ — PHI CÔNG (POSHOLD): dừng'
+    for mode in ('STABILIZE', 'SMART_RTL', 'ALT_HOLD', 'LAND'):   # mode dài: bỏ ': dừng', không cắt giữa chữ
+        for fs in (4, 5):
+            w = takeover_text(S(mode=mode, system_status=fs), dropped=True)
+            assert fit_text('FIRE: ' + w) == 'FIRE: ' + w and w.startswith('ĐÃ THẢ — ') and f'({mode})' in w, w
 
     # lệnh từ mạng: chỉ đúng action + số hữu hạn trong khoảng mới qua
     ok = '{"action":"fire_target","args":{"lat":-35.36,"lon":149.16}}'
