@@ -123,17 +123,18 @@ def pick_radius(radius, default, max_r):
     return r
 
 
-def pick_alts(alt, drop, lo, hi, search_alt, drop_alt):
+def pick_alts(alt, drop, lo, hi, search_alt, drop_alt, drop_lo=1.0):
     """(độ cao bay, hạ cách lửa) người vận hành chọn -> (alt, drop), hoặc chuỗi lý do từ chối.
     Thiếu thì lấy mặc định của node; drop mặc định không cao hơn alt (không leo lên để thả).
-    drop trong [lo, alt]: thấp hơn min_alt là sát lửa / mặt đất, cao hơn alt là leo lên thả.
+    drop trong [drop_lo, alt]: sàn riêng (min_drop), KHÔNG theo min_alt - user 02/12/2026: cho
+    nhập thấp, GUI chỉ cảnh báo dưới 5 m. Cao hơn alt là leo lên thả.
     Từ chối chứ không kẹp: người vận hành phải bay đúng số đã chọn, hoặc biết là không."""
     alt = search_alt if alt is None else alt
     drop = min(drop_alt, alt) if drop is None else drop
     if not lo <= alt <= hi:
         return f'Từ chối: độ cao {alt:g} ngoài {lo:g}-{hi:g} m'
-    if not lo <= drop <= alt:
-        return f'Từ chối: mức thả {drop:g} ngoài {lo:g}-{alt:g} m'
+    if not drop_lo <= drop <= alt:
+        return f'Từ chối: mức thả {drop:g} ngoài {drop_lo:g}-{alt:g} m'
     return alt, drop
 
 
@@ -205,6 +206,7 @@ class FireMission(GuidedNode):
         # còn ~11 px, PnP lệch 1.8 m ngang, 9 m dọc; ở
         # 40 m lệch 0.4 m. Nên tìm ở cao bao nhiêu cũng được, thả thì hạ về đây.
         self.drop_alt = p('drop_alt', 20.0)
+        self.min_drop = p('min_drop', 1.0)        # sàn cứng hạ cách lửa; dưới 5 m GUI chỉ cảnh báo
         self.drop_tol = p('drop_tol', 0.3)          # lệch ngang tối đa lúc thả (m)
         self.descend_r = p('descend_radius', 2.0)   # lệch ngang hơn mức này thì chưa hạ
         self.target = None
@@ -256,7 +258,7 @@ class FireMission(GuidedNode):
             return self.notify('Đang có nhiệm vụ: không nhận mới', StatusText.WARNING)
         lat, lon, alt, drop, radius = cmd
         # Kiểm HẾT rồi mới đổi gì: lệnh bị từ chối không được để lại ring_step/drop_alt nửa vời.
-        ok = pick_alts(alt, drop, self.min_alt, self.max_alt, self.search_alt, self.drop_alt)
+        ok = pick_alts(alt, drop, self.min_alt, self.max_alt, self.search_alt, self.drop_alt, self.min_drop)
         r = pick_radius(radius, self.search_radius, self.max_search_radius)
         for bad in (ok, r):
             if isinstance(bad, str):
@@ -650,7 +652,9 @@ def _selfcheck():
     assert pick_alts(4.0, 2.0, *real) == (4.0, 2.0)
     assert pick_alts(2.0, None, *real) == (2.0, 2.0), 'bay 2 m mà mặc định thả 3 m = leo lên thả'
     assert pick_alts(5.0, 5.0, *real) == (5.0, 5.0), 'thả ngay ở độ cao bay được'
-    for alt, drop in [(20.0, None), (1.0, None), (5.0, 1.5), (4.0, 4.5), (None, 6.0)]:
+    assert pick_alts(5.0, 1.5, *real) == (5.0, 1.5), 'hạ cách lửa dưới min_alt: cho, GUI cảnh báo'
+    assert pick_alts(20.0, 3.0, 5.0, 120.0, 20.0, 20.0) == (20.0, 3.0), 'sim min_alt 5 vẫn thả 3 m được'
+    for alt, drop in [(20.0, None), (1.0, None), (5.0, 0.5), (4.0, 4.5), (None, 6.0)]:
         assert isinstance(pick_alts(alt, drop, *real), str), (alt, drop)
     assert pick_alts(None, None, 5.0, 120.0, 20.0, 20.0) == (20.0, 20.0), 'sim giữ nguyên'
 
