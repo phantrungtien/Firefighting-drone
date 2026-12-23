@@ -6,8 +6,8 @@
 Node: chờ lệnh -> (arm + cất cánh nếu đang dưới đất) -> bay thẳng tới điểm chấm
 -> bay vòng nở dần quanh điểm đó tới khi detector thấy đóm lửa -> TỰ bay tới ngay trên, hạ, thả bóng - KHÔNG chờ
 người vận hành xác nhận (user 20/11/2026; bỏ thanh trượt "THẢ BÓNG" của 29/10) -> giữ nguyên chỗ thả `drop_hold`
-3 s cho bóng rời cơ cấu -> leo lại độ cao tìm, treo trên đám cháy `observe` 30 s, báo còn cháy hay không (user
-24/12/2026) -> bay thẳng về chỗ ARM (GUIDED) rồi LAND, không RTL (user 16/11/2026). Bỏ giữa chừng = RTL.
+3 s cho bóng rời cơ cấu (user 24/12/2026) -> leo lại độ cao tìm -> bay thẳng về chỗ ARM (GUIDED) rồi LAND, không
+RTL (user 16/11/2026). Bỏ giữa chừng = RTL. Treo quan sát đám cháy sau khi thả (observe_fire): đang TẮT, xem go_home.
 Lọc báo nhầm chỉ còn ở detector: fire_locator đủ confirm_frames, run_gui có Gemini thì Gemini xác nhận hộp lửa.
 Mỗi bước báo STATUSTEXT lên GCS (tab Thông báo).
 
@@ -184,6 +184,7 @@ def fire_verdict(seen, frames, start, end, last=10.0):
     """Đánh giá đám cháy sau khi treo quan sát [start, end] -> (câu báo, có phải cảnh báo). seen = giờ nhận từng
     /fire/target trong vùng, frames = giờ nhận từng /fire/detections (run_gui gửi mọi khung, cả khi không có lửa).
     Kết luận theo `last` s CUỐI: bóng nổ + bột tan mất vài giây, Gemini quét trễ 1-7 s nên đầu đợt còn là lửa cũ.
+    Treo ngắn hơn `last` (mặc định 5 s) thì tính cả đợt: dễ còn báo lửa cũ, nghiêng về phía CÒN CHÁY.
     Thấy một lần là CÒN CHÁY; không thấy mà camera/detector chết thì là KHÔNG RÕ, không phải hết cháy.
     ponytail: chỉ camera thường - khói che / than âm ỉ vẫn ra 'không còn thấy lửa'; cần chắc hơn thì đọc cảm biến nhiệt."""
     total = round(end - start)
@@ -228,7 +229,7 @@ class FireMission(GuidedNode):
         # Mở cơ cấu xong giữ NGUYÊN chỗ thả bấy nhiêu s, cơ cấu vẫn mở, rồi mới leo (user 24/12/2026: bóng chỉ rơi khi
         # drone đã leo). Tlog 03/12 + 09/12, cả 3 lần thả: SERVO16 lên 1900 thì ~0.2 s sau drone đã leo, 1.5 s sau đóng.
         self.drop_hold = p('drop_hold', 3.0)
-        self.observe = p('observe', 30.0)           # thả xong leo lại, treo quan sát đám cháy bao nhiêu s; 0 = bỏ
+        self.observe = p('observe', 5.0)            # treo quan sát sau khi thả bao nhiêu s - đang TẮT, xem go_home
         self.descend_r = p('descend_radius', 2.0)   # lệch ngang hơn mức này thì chưa hạ
         self.target = None
         # Vùng nhận đám cháy (cx, cy, r): điểm chấm + phạm vi tìm + 1 vòng (ring_step, ~nửa vết camera). Sim 21/11/2026:
@@ -382,8 +383,8 @@ class FireMission(GuidedNode):
         return res
 
     def go_home(self, t_rel, zoom=1.0, close_after=1.5):
-        """Sau lệnh mở: giữ nguyên chỗ thả drop_hold s, leo THẲNG ĐỨNG lên search_alt, treo quan sát đám cháy
-        (observe_fire), bay thẳng về chỗ ARM ở search_alt (GUIDED - cùng đường, cùng độ cao lúc đi), LAND tại đó. Thay RTL: RTL leo lên RTL_ALT (sim 15 m)
+        """Sau lệnh mở: giữ nguyên chỗ thả drop_hold s, leo THẲNG ĐỨNG lên search_alt, bay thẳng về chỗ ARM ở
+        search_alt (GUIDED - cùng đường, cùng độ cao lúc đi), LAND tại đó. Thay RTL: RTL leo lên RTL_ALT (sim 15 m)
         rồi hạ chậm - đo sim 16/11 mất ~50 s của chu trình 78 s. Cơ cấu thả đóng `close_after` s sau khi
         hết drop_hold, TRONG LÚC leo. Không có chỗ ARM (giao điểm lúc đang bay) / bay về quá hạn: RTL.
         True = đã hạ cánh, disarm. Bị giành lái: báo 'ĐÃ THẢ — ...: dừng' rồi buông."""
@@ -407,8 +408,9 @@ class FireMission(GuidedNode):
                 return pilot()
         if self.fly_to(p.x, p.y, self.search_alt, tol=0.5, timeout=30.0 + self.search_alt, stop=close) == 'pilot':
             return pilot()
-        if self.observe > 0 and self.observe_fire(p.x, p.y, zoom, close) == 'pilot':
-            return pilot()
+        # TẮT treo `observe` 5 s quan sát + đánh giá đám cháy sau khi thả (user 24/12/2026). Muốn lại: mở 2 dòng dưới.
+        # if self.observe > 0 and self.observe_fire(p.x, p.y, zoom, close) == 'pilot':
+        #     return pilot()
         if self.home is None:
             res = 'none'
         else:
@@ -738,6 +740,8 @@ def _selfcheck():
     assert fire_verdict(live, live, 0.0, 30.0) == ('CÒN CHÁY: thấy lửa 30/30 s', True)
     assert fire_verdict(live + [30.05], live, 0.0, 30.1)[0] == 'CÒN CHÁY: thấy lửa 30/30 s'
     assert fire_verdict([t for t in live if t < 8], live, 0.0, 30.0) == ('Không còn thấy lửa (8/30 s)', False)
+    assert fire_verdict([0.5], live[:25], 0.0, 5.0) == ('CÒN CHÁY: thấy lửa 1/5 s', True), 'treo 5 s: tính cả đợt'
+    assert fire_verdict([], live[:25], 0.0, 5.0) == ('Không còn thấy lửa (0/5 s)', False)
     assert fire_verdict([25.0], live, 0.0, 30.0)[0].startswith('CÒN CHÁY'), 'bùng lại lúc cuối mà báo hết cháy'
     for dead in ([], [t for t in live if t < 20]):
         assert fire_verdict([1.0], dead, 0.0, 30.0) == ('KHÔNG RÕ còn cháy: mất hình camera', True), 'camera chết != hết cháy'

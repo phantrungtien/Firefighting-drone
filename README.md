@@ -79,9 +79,8 @@ Tuỳ chọn: `HEADLESS=1` (không cửa sổ Gazebo), `VIDEO=0` (không MJPEG),
    **giữ nguyên chỗ thả `drop_hold` 3 s, cơ cấu vẫn mở** (user 24/12/2026: bóng chỉ rơi khi drone đã leo; tlog 03/12
    và 09/12: servo vừa mở ~0.2 s thì drone đã leo), rồi mới leo và RELEASE (1100, như RC5 về) đóng lại.
    Vì sao 20 m: đo 18/10/2026, ở 100 m mã còn ~11 px, PnP lệch 1.8 m ngang / 9 m dọc.
-6. **Quan sát rồi về** (user 24/12/2026): leo thẳng đứng lại `alt`, treo trên đám cháy `observe` 30 s (0 = bỏ, về
-   ngay) ở zoom lúc phát hiện, báo theo 10 s cuối: `CÒN CHÁY` / `Không còn thấy lửa` / `KHÔNG RÕ` (mất hình camera).
-   Chỉ báo, không thả lại. Camera thường: khói che hay than âm ỉ vẫn có thể ra "không còn thấy lửa".
+6. **Về ngay**: leo thẳng đứng lại `alt`. Bước treo `observe` 5 s quan sát, đánh giá đám cháy đang comment trong
+   `go_home` (user 24/12/2026), mở lại 2 dòng là chạy.
    Sau đó bay thẳng về chỗ ARM ở `alt` (GUIDED, cùng đường lúc đi), `LAND` tại đó; cơ cấu thả đóng 1.5 s sau
    khi bắt đầu leo. Không RTL: RTL leo lên RTL_ALT rồi hạ chậm (sim: ~50 s của chu trình 78 s). Giao điểm lúc đang
    bay sẵn (không có chỗ ARM) / bay về quá hạn: RTL như cũ.
