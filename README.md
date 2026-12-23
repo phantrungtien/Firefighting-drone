@@ -76,11 +76,14 @@ Tuỳ chọn: `HEADLESS=1` (không cửa sổ Gazebo), `VIDEO=0` (không MJPEG),
    nóc nhà cấp 4 (mái 4 m): mái hiện ra ở ~27 m, drone dừng ~21 m trên mái, bóng lệch 7–14 cm. Chưa có số đo nào thì coi
    mặt đất ngang chỗ cất cánh và báo lên GCS.
    Lệch < 0.3 m, đúng độ cao, đứng yên 2 s -> `DO_GRIPPER` GRAB (servo GRIP_GRAB 1900, như gạt RC5 lên) thả bóng,
-   2 s sau RELEASE (1100, như RC5 về) đóng lại.
+   **giữ nguyên chỗ thả `drop_hold` 3 s, cơ cấu vẫn mở** (user 24/12/2026: bóng chỉ rơi khi drone đã leo; tlog 03/12
+   và 09/12: servo vừa mở ~0.2 s thì drone đã leo), rồi mới leo và RELEASE (1100, như RC5 về) đóng lại.
    Vì sao 20 m: đo 18/10/2026, ở 100 m mã còn ~11 px, PnP lệch 1.8 m ngang / 9 m dọc.
-6. **Về ngay** (user 16/11/2026, cần cycle time thấp - đã BỎ vòng kiểm tra sau thả): leo thẳng đứng lại `alt`,
-   bay thẳng về chỗ ARM ở `alt` (GUIDED, cùng đường lúc đi), `LAND` tại đó; cơ cấu thả đóng 1.5 s sau lúc nhả,
-   trong lúc bay. Không RTL: RTL leo lên RTL_ALT rồi hạ chậm (sim: ~50 s của chu trình 78 s). Giao điểm lúc đang
+6. **Quan sát rồi về** (user 24/12/2026): leo thẳng đứng lại `alt`, treo trên đám cháy `observe` 30 s (0 = bỏ, về
+   ngay) ở zoom lúc phát hiện, báo theo 10 s cuối: `CÒN CHÁY` / `Không còn thấy lửa` / `KHÔNG RÕ` (mất hình camera).
+   Chỉ báo, không thả lại. Camera thường: khói che hay than âm ỉ vẫn có thể ra "không còn thấy lửa".
+   Sau đó bay thẳng về chỗ ARM ở `alt` (GUIDED, cùng đường lúc đi), `LAND` tại đó; cơ cấu thả đóng 1.5 s sau
+   khi bắt đầu leo. Không RTL: RTL leo lên RTL_ALT rồi hạ chậm (sim: ~50 s của chu trình 78 s). Giao điểm lúc đang
    bay sẵn (không có chỗ ARM) / bay về quá hạn: RTL như cũ.
 7. Bỏ task giữa chừng (không thấy lửa, chưa ổn định để thả...): leo thẳng đứng lại `alt` rồi RTL (RTL
    bay về ở độ cao hiện tại - ở 20 m là đâm vào cái nhà lúc đi đã vượt qua). Chờ disarm, node thoát.

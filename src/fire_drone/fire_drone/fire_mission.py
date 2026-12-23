@@ -5,8 +5,9 @@
 
 Node: chờ lệnh -> (arm + cất cánh nếu đang dưới đất) -> bay thẳng tới điểm chấm
 -> bay vòng nở dần quanh điểm đó tới khi detector thấy đóm lửa -> TỰ bay tới ngay trên, hạ, thả bóng - KHÔNG chờ
-người vận hành xác nhận (user 20/11/2026; bỏ thanh trượt "THẢ BÓNG" của 29/10) -> bay thẳng về chỗ ARM ở độ cao
-tìm (GUIDED) rồi LAND - không vòng kiểm tra, không RTL (user 16/11/2026: cần cycle time thấp). Bỏ giữa chừng = RTL.
+người vận hành xác nhận (user 20/11/2026; bỏ thanh trượt "THẢ BÓNG" của 29/10) -> giữ nguyên chỗ thả `drop_hold`
+3 s cho bóng rời cơ cấu -> leo lại độ cao tìm, treo trên đám cháy `observe` 30 s, báo còn cháy hay không (user
+24/12/2026) -> bay thẳng về chỗ ARM (GUIDED) rồi LAND, không RTL (user 16/11/2026). Bỏ giữa chừng = RTL.
 Lọc báo nhầm chỉ còn ở detector: fire_locator đủ confirm_frames, run_gui có Gemini thì Gemini xác nhận hộp lửa.
 Mỗi bước báo STATUSTEXT lên GCS (tab Thông báo).
 
@@ -31,6 +32,7 @@ from mavros_msgs.srv import CommandLong
 from rclpy.qos import DurabilityPolicy, QoSProfile, qos_profile_sensor_data
 from sensor_msgs.msg import NavSatFix
 from std_msgs.msg import Bool, Float32, String
+from vision_msgs.msg import Detection2DArray
 
 from fire_drone.guided import GuidedNode
 
@@ -178,6 +180,21 @@ def in_zone(x, y, zone):
     return zone is None or math.dist((x, y), zone[:2]) <= zone[2]
 
 
+def fire_verdict(seen, frames, start, end, last=10.0):
+    """Đánh giá đám cháy sau khi treo quan sát [start, end] -> (câu báo, có phải cảnh báo). seen = giờ nhận từng
+    /fire/target trong vùng, frames = giờ nhận từng /fire/detections (run_gui gửi mọi khung, cả khi không có lửa).
+    Kết luận theo `last` s CUỐI: bóng nổ + bột tan mất vài giây, Gemini quét trễ 1-7 s nên đầu đợt còn là lửa cũ.
+    Thấy một lần là CÒN CHÁY; không thấy mà camera/detector chết thì là KHÔNG RÕ, không phải hết cháy.
+    ponytail: chỉ camera thường - khói che / than âm ỉ vẫn ra 'không còn thấy lửa'; cần chắc hơn thì đọc cảm biến nhiệt."""
+    total = round(end - start)
+    secs = min(total, len({int(t - start) for t in seen}))   # treo 30.1 s: đừng ra '31/30 s'
+    if any(t >= end - last for t in seen):
+        return f'CÒN CHÁY: thấy lửa {secs}/{total} s', True
+    if not any(t >= end - 3.0 for t in frames):
+        return 'KHÔNG RÕ còn cháy: mất hình camera', True
+    return f'Không còn thấy lửa ({secs}/{total} s)', False
+
+
 def orbit_points(cx, cy, radius, step=6.0):
     """Các điểm trên vòng tròn tâm (cx, cy), cách nhau ~step m, khép kín vòng."""
     n = max(6, math.ceil(2 * math.pi * radius / step))
@@ -208,6 +225,10 @@ class FireMission(GuidedNode):
         self.drop_alt = p('drop_alt', 20.0)
         self.min_drop = p('min_drop', 1.0)        # sàn cứng hạ cách lửa; dưới 5 m GUI chỉ cảnh báo
         self.drop_tol = p('drop_tol', 0.3)          # lệch ngang tối đa lúc thả (m)
+        # Mở cơ cấu xong giữ NGUYÊN chỗ thả bấy nhiêu s, cơ cấu vẫn mở, rồi mới leo (user 24/12/2026: bóng chỉ rơi khi
+        # drone đã leo). Tlog 03/12 + 09/12, cả 3 lần thả: SERVO16 lên 1900 thì ~0.2 s sau drone đã leo, 1.5 s sau đóng.
+        self.drop_hold = p('drop_hold', 3.0)
+        self.observe = p('observe', 30.0)           # thả xong leo lại, treo quan sát đám cháy bao nhiêu s; 0 = bỏ
         self.descend_r = p('descend_radius', 2.0)   # lệch ngang hơn mức này thì chưa hạ
         self.target = None
         # Vùng nhận đám cháy (cx, cy, r): điểm chấm + phạm vi tìm + 1 vòng (ring_step, ~nửa vết camera). Sim 21/11/2026:
@@ -221,7 +242,10 @@ class FireMission(GuidedNode):
         self.fix, self.fix_t = None, 0.0
         self.vel = TwistStamped()
         self.yaw = 0.0
+        self.seen, self.frames = [], []             # giờ nhận lửa / khung detector, xem fire_verdict
         self.create_subscription(PointStamped, '/fire/target', self._on_target, 10)
+        self.create_subscription(Detection2DArray, '/fire/detections',
+                                 lambda m: self.frames.append(time.time()), 10)
         self.ground = []    # z mặt đất quanh đám cháy, ground_range đo bằng camera 2D
         self.create_subscription(Float32, '/fire/ground_z',
                                  lambda m: self.ground.append(m.data), 10)
@@ -249,6 +273,7 @@ class FireMission(GuidedNode):
                                           f'{math.dist((p.x, p.y), self.zone[:2]):.0f} m > {self.zone[2]:.0f} m')
             return
         self.target = msg
+        self.seen.append(time.time())
 
     def _on_cmd(self, msg):
         cmd = parse_fire_cmd(msg.data)
@@ -343,11 +368,24 @@ class FireMission(GuidedNode):
         if not self.ensure_mode('RTL', timeout=240.0) and self.state.armed and self.state.mode == 'GUIDED':
             self.notify('KHÔNG VÀO ĐƯỢC RTL: cần phi công', StatusText.CRITICAL)
 
-    def go_home(self, t_rel, close_after=1.5):
-        """Sau khi thả (user 16/11/2026, cycle time thấp): leo THẲNG ĐỨNG lên search_alt, bay thẳng về chỗ ARM ở
-        search_alt (GUIDED - cùng đường, cùng độ cao lúc đi), LAND tại đó. Thay RTL: RTL leo lên RTL_ALT (sim 15 m)
-        rồi hạ chậm - đo sim 16/11 mất ~50 s của chu trình 78 s. Cơ cấu thả đóng `close_after` s sau lúc nhả,
-        TRONG LÚC bay (bản cũ đứng chờ 2 s). Không có chỗ ARM (giao điểm lúc đang bay) / bay về quá hạn: RTL.
+    def observe_fire(self, x, y, zoom, stop):
+        """Treo trên đám cháy `observe` s ở search_alt rồi báo đánh giá (fire_verdict). zoom = zoom lúc phát hiện:
+        lửa chỉ thấy được ở x2 mà nhìn lại ở x1 là báo nhầm 'không còn'. Trả 'pilot' nếu bị giành lái."""
+        self.notify(f'Quan sát đám cháy {self.observe:.0f} s')
+        self.set_zoom(zoom)
+        self.seen, self.frames, start = [], [], time.time()
+        res = self.fly_to(x, y, self.search_alt, tol=-1.0, timeout=self.observe, stop=stop)
+        self.set_zoom(1.0)
+        if res != 'pilot':
+            text, warn = fire_verdict(self.seen, self.frames, start, time.time())
+            self.notify(text, StatusText.WARNING if warn else StatusText.INFO)
+        return res
+
+    def go_home(self, t_rel, zoom=1.0, close_after=1.5):
+        """Sau lệnh mở: giữ nguyên chỗ thả drop_hold s, leo THẲNG ĐỨNG lên search_alt, treo quan sát đám cháy
+        (observe_fire), bay thẳng về chỗ ARM ở search_alt (GUIDED - cùng đường, cùng độ cao lúc đi), LAND tại đó. Thay RTL: RTL leo lên RTL_ALT (sim 15 m)
+        rồi hạ chậm - đo sim 16/11 mất ~50 s của chu trình 78 s. Cơ cấu thả đóng `close_after` s sau khi
+        hết drop_hold, TRONG LÚC leo. Không có chỗ ARM (giao điểm lúc đang bay) / bay về quá hạn: RTL.
         True = đã hạ cánh, disarm. Bị giành lái: báo 'ĐÃ THẢ — ...: dừng' rồi buông."""
         pending = [True]
 
@@ -356,14 +394,20 @@ class FireMission(GuidedNode):
             return False
 
         def close():   # gọi trong vòng bay (stop=): đóng cơ cấu đúng một lần, không dừng bay
-            if pending[0] and time.time() - t_rel >= close_after:
+            if pending[0] and time.time() - t_rel >= self.drop_hold + close_after:
                 pending[0] = False
                 if not self.gripper(GRIP_CLOSE):   # như gạt RC5 về 994
                     self.notify('Lệnh đóng cơ cấu bị từ chối', StatusText.WARNING)
             return False
 
         p = self.pose.pose.position
+        if self.drop_hold > 0:
+            self.notify(f'Giữ {self.drop_hold:.0f} s chờ bóng rơi')
+            if self.fly_to(p.x, p.y, self.alt, tol=-1.0, timeout=self.drop_hold, stop=close) == 'pilot':
+                return pilot()
         if self.fly_to(p.x, p.y, self.search_alt, tol=0.5, timeout=30.0 + self.search_alt, stop=close) == 'pilot':
+            return pilot()
+        if self.observe > 0 and self.observe_fire(p.x, p.y, zoom, close) == 'pilot':
             return pilot()
         if self.home is None:
             res = 'none'
@@ -373,7 +417,7 @@ class FireMission(GuidedNode):
             # hạn = 2 s/m: drone thật WP_SPD ~1 m/s
             res = self.fly_to(*self.home, self.search_alt, tol=0.5, timeout=30.0 + 2.0 * d, stop=close)
         if pending[0]:   # về tới nơi trước close_after (chỗ ARM ngay dưới đám cháy): chờ nốt rồi đóng
-            self.wait_until(lambda: close() or not pending[0], close_after + 1.0)
+            self.wait_until(lambda: close() or not pending[0], self.drop_hold + close_after + 1.0)
         if res == 'pilot':
             return pilot()
         if res != 'ok':
@@ -562,7 +606,7 @@ class FireMission(GuidedNode):
             # bị giành lái cũng trả False - phải tách ra, không thì báo nhầm "không thấy"
             return self.give_up('đang tìm kiếm' if pilot_has_it(self.state)
                                 else f'Không phát hiện cháy trong {self.search_radius:.0f} m')
-        t = self.target.point
+        t, zoom = self.target.point, self.zoom
         self.notify(f'Phát hiện cháy ({t.x:.1f}, {t.y:.1f}) m, x{self.zoom:g}')
         self.notify(f'Tự thả: hạ tới {self.drop_alt:.0f} m')
         # WPNAV_SPEED_DN 1.5 m/s: hạ 100 -> 20 m mất ~55 s, cộng thời gian canh lại tâm.
@@ -578,7 +622,7 @@ class FireMission(GuidedNode):
             self.notify('Thiếu số đo mặt đất: mốc ARM', StatusText.WARNING)   # ground_range không ra số (thiếu vân?)
         log.info(f'mat dat: camera 2D {fz:.2f} ({len(self.ground)} so do), PnP ma ArUco {t.z - self.z0:.2f}')
         self.set_zoom(1.0)
-        landed = self.go_home(t_rel)
+        landed = self.go_home(t_rel, zoom)
         log.info('ha canh xong, da disarm' if landed else 'chua ha canh / phi cong lai')
         # Đã thả = xong việc (mã 0): về / hạ cánh bị ngắt thì go_home đã tự báo lý do. Trả `landed` như cũ thì bridge
         # đẩy 'kết thúc (mã 1)' lên tablet ngay sau một lần thả thành công (bay thật 03/12/2026).
@@ -688,6 +732,16 @@ def _selfcheck():
     assert in_zone(0.7, 0.8, None), 'chưa giao điểm: chưa lọc'
     assert not in_zone(0.7, 0.8, (10.0, -10.0, 4.0)), 'báo nhầm cách điểm chấm 14 m mà vẫn nhận -> thả cạnh người'
     assert in_zone(12.5, -11.5, (10.0, -10.0, 4.0)) and not in_zone(13.0, -13.0, (10.0, -10.0, 4.0))
+
+    # đánh giá sau khi thả: treo 30 s (0..30), detector 5 Hz
+    live = [i * 0.2 for i in range(150)]
+    assert fire_verdict(live, live, 0.0, 30.0) == ('CÒN CHÁY: thấy lửa 30/30 s', True)
+    assert fire_verdict(live + [30.05], live, 0.0, 30.1)[0] == 'CÒN CHÁY: thấy lửa 30/30 s'
+    assert fire_verdict([t for t in live if t < 8], live, 0.0, 30.0) == ('Không còn thấy lửa (8/30 s)', False)
+    assert fire_verdict([25.0], live, 0.0, 30.0)[0].startswith('CÒN CHÁY'), 'bùng lại lúc cuối mà báo hết cháy'
+    for dead in ([], [t for t in live if t < 20]):
+        assert fire_verdict([1.0], dead, 0.0, 30.0) == ('KHÔNG RÕ còn cháy: mất hình camera', True), 'camera chết != hết cháy'
+
     pts = orbit_points(18, 12, 8)
     assert all(abs(math.hypot(x - 18, y - 12) - 8) < 1e-9 for x, y in pts)
     assert pts[0] == pts[-1] or math.dist(pts[0], pts[-1]) < 1e-9, 'vòng phải khép kín'
@@ -703,6 +757,8 @@ def _selfcheck():
     # chữ có dấu: đo theo BYTE. Các câu dài nhất với số xấu nhất phải tới GCS nguyên vẹn
     for w in ('Từ chối: chưa rõ trạng thái PreArm', 'Đang có nhiệm vụ: không nhận mới', 'Tiếp cận mục tiêu và tìm kiếm',
               'ĐÃ THẢ: sai lệch 0.30 m, cao 120.0 m', 'Tự thả: hạ tới 120 m', 'Về chỗ ARM ở 120 m rồi hạ cánh',
+              'Giữ 120 s chờ bóng rơi', 'Quan sát đám cháy 120 s', 'CÒN CHÁY: thấy lửa 120/120 s', 'KHÔNG RÕ còn cháy: mất hình camera',
+              'Không còn thấy lửa (120/120 s)',
               'Không về được chỗ ARM: RTL', 'PHI CÔNG CAN THIỆP (STABILIZE): dừng', 'FC FAILSAFE (STABILIZE): dừng', 'GIỮ VỊ TRÍ: nhiệm vụ gián đoạn',
               'Chưa ổn định: hủy thả -> RTL', 'Không vào GUIDED (STABILIZE): dừng',
               'Mục tiêu (-300, -300) m, độ cao 120 m', 'Phát hiện cháy (-300.0, -300.0) m, x5',
